@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <title>问 AI（测试页）</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
+    h1 { font-size: 20px; }
+    textarea { width: 100%; height: 70px; font-size: 15px; padding: 8px; box-sizing: border-box; }
+    button { margin-top: 8px; padding: 8px 20px; font-size: 15px; cursor: pointer; }
+    #out { margin-top: 16px; padding: 14px; border: 1px solid #ddd; border-radius: 8px;
+           min-height: 60px; white-space: pre-wrap; line-height: 1.7; background: #fafafa; }
+    .hint { color: #888; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>问 AI（连的是你后端的 /ask）</h1>
+  <textarea id="q" placeholder="比如：用三句话解释什么是酒店入住率">用三句话解释什么是酒店入住率</textarea>
+  <div><button id="go">发送</button> <span class="hint">答案会一个字一个字冒出来（流式）</span></div>
+  <div id="out"></div>
+
+  <script>
+    const btn = document.getElementById('go')
+    const out = document.getElementById('out')
+    const q = document.getElementById('q')
+
+    btn.onclick = async () => {
+      out.textContent = ''
+      btn.disabled = true
+      try {
+        // 1. 发 POST 请求到你后端的 /ask
+        const res = await fetch('http://localhost:8787/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question: q.value }),
+        })
+        // 2. 一段段读流式返回（这就是前端接流式的标准写法）
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          out.textContent += decoder.decode(value, { stream: true }) // 每来一段就追加显示
+        }
+      } catch (e) {
+        out.textContent = '出错了：' + e.message
+      } finally {
+        btn.disabled = false
+      }
+    }
+  </script>
+</body>
+</html>

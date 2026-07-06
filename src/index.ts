@@ -5,7 +5,8 @@ import { cors } from 'hono/cors'
 import { z } from 'zod'
 import { streamText } from 'hono/streaming'
 import { provider } from './data/index.js'
-import { anthropic, MODEL } from './llm.js'
+import { ai, MODEL } from './llm.js'
+import { Type } from '@google/genai'   // 第4关：定义工具参数类型（OBJECT/STRING…）用
 
 const app = new Hono()
 
@@ -87,18 +88,115 @@ app.post('/ask', async (c) => {
 
   // streamText：把这个响应变成“边生成边发”的流，而不是等全部好了再发。
   return streamText(c, async (stream) => {
-    const llm = anthropic.messages.stream({
+    const llm = await ai.models.generateContentStream({
       model: MODEL,
-      max_tokens: 1024,
-      messages: [{ role: 'user', content: parsed.data.question }],
+      contents: parsed.data.question,
+      config: { maxOutputTokens: 1024 },
     })
-    // 大模型每吐一小段文字，就立刻写给前端。
-    for await (const event of llm) {
-      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-        await stream.write(event.delta.text)
-      }
+    // Gemini 的每个 chunk 里，chunk.text 直接就是新增的一段文字。
+    // 比 Anthropic 简单：不用筛事件类型，有文字就发。
+    for await (const chunk of llm) {
+      if (chunk.text) await stream.write(chunk.text)
     }
   })
+})
+
+// —— 第 4 关 · Tool Use（让 AI 自己决定要不要查库）——
+// 核心：调两次 AI，中间夹一次你自己的查库。
+// 例：POST /ask-smart  body: { "question": "3月份的支付订单情况怎么样？" }
+
+// ① 这是给 AI 看的「菜单」：告诉它有个工具叫 getPaymentReport，干啥、要啥参数。
+//    注意：这里只是「描述」，AI 看了会决定要不要点它——真正执行在下面 ③。
+const paymentTool = {
+  name: 'getPaymentReport',
+  description: '查询某个时间段（可选某家酒店）的支付订单报表。用户问到订单、营收、支付、成交等真实数据时调用它。',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      from: { type: Type.STRING, description: '开始日期，格式 YYYY-MM-DD' },
+      to: { type: Type.STRING, description: '结束日期，格式 YYYY-MM-DD' },
+      hotelid: { type: Type.STRING, description: '酒店ID，可选，如 H000017' },
+    },
+    required: ['from', 'to'],
+  },
+}
+
+// 多轮记忆：多了个可选的 sessionId，用来标记“这是哪一段对话”
+const askSmartBody = z.object({
+  question: z.string().min(1, 'question 不能为空'),
+  sessionId: z.string().optional(), // 不传就当一段临时对话
+})
+
+// —— 存对话历史的地方 ——
+// key = sessionId，value = 那段对话的 contents 数组。
+// 这里用内存 Map：简单、够学，但①所有人共享这台进程 ②重启就清空。
+// 真实产品会换成 Redis / 数据库（你公司那套），换的只是“存哪”，思路不变。
+const sessions = new Map<string, any[]>()
+
+app.post('/ask-smart', async (c) => {
+  const parsed = askSmartBody.safeParse(await c.req.json().catch(() => ({})))
+  if (!parsed.success) {
+    return c.json({ ok: false, errors: parsed.error.flatten().fieldErrors }, 400)
+  }
+  const { question, sessionId = 'default' } = parsed.data
+
+  // ★变化：不再每次从空开始，而是把这个 session 的旧历史翻出来，接着往后加。
+  const contents: any[] = sessions.get(sessionId) ?? []
+  contents.push({ role: 'user', parts: [{ text: question }] })
+  const config = {
+    // 改动1：给 AI 定行为准则——信息不全时反问，别瞎猜
+    systemInstruction:
+      '你是酒店报表助手。只要用户给的时间能推断出明确起止日期就直接查询：' +
+      '如"2024年3月"对应 from=2024-03-01、to=2024-03-31，"第一季度"对应1-3月，不要再追问到具体某天。' +
+      '只有当用户完全没提任何时间时，才反问是哪段时间；任何情况下都不要自己编造用户没提到的日期。',
+    tools: [{ functionDeclarations: [paymentTool] }],
+  }
+
+  try {
+    // ① 第一次调 AI：带着菜单 + 完整历史，看它想不想点单
+    const first = await ai.models.generateContent({ model: MODEL, contents, config })
+    const call = first.functionCalls?.[0]
+
+    // 如果 AI 没点单（问的是常识），把它的文字答案也存进历史，再返回
+    if (!call) {
+      contents.push({ role: 'model', parts: [{ text: first.text }] })
+      sessions.set(sessionId, contents) // ★把更新后的历史存回去
+      return c.json({ ok: true, used_db: false, answer: first.text })
+    }
+
+    // ② AI 点了单 → 先用 zod 校验它抽的参数（复用关2的 paymentQuery），再决定查不查库
+    const checked = paymentQuery.safeParse(call.args)
+    let toolResult: any
+    if (!checked.success) {
+      // 改动2：参数不合法就不查库，把错误当“工具结果”喂回给 AI，让它去问用户澄清
+      toolResult = { error: '参数不合法，无法查询', details: checked.error.flatten().fieldErrors }
+    } else {
+      const rows = await provider.getPaymentReport(checked.data)
+      toolResult = { rows }
+    }
+
+    // ③ 第二次调 AI：把「AI 的点单」+「工具结果（真数据 或 错误）」一起塞回去，让它讲成人话
+    contents.push({ role: 'model', parts: [{ functionCall: call }] })
+    contents.push({
+      role: 'user',
+      parts: [{ functionResponse: { name: call.name, response: toolResult } }],
+    })
+    const second = await ai.models.generateContent({ model: MODEL, contents, config })
+
+    // ★把 AI 最终的人话答案也存进历史，下一轮才接得上
+    contents.push({ role: 'model', parts: [{ text: second.text }] })
+    sessions.set(sessionId, contents)
+
+    return c.json({
+      ok: true,
+      used_db: checked.success, // 参数不合法时其实没查库，如实反映
+      called: { name: call.name, args: call.args },
+      turns: contents.length, // 顺手回给你看：这段对话现在攒了几条历史
+      answer: second.text,
+    })
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 500)
+  }
 })
 
 const port = 8787

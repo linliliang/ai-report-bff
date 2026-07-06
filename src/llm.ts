@@ -1,8 +1,16 @@
-import Anthropic from '@anthropic-ai/sdk'
+import { GoogleGenAI } from '@google/genai'
+import { ProxyAgent, setGlobalDispatcher } from 'undici'
 
-// 连 Claude 的客户端。它会自动读环境变量 ANTHROPIC_API_KEY（在 .env 里填）。
-// 就像 db.ts 里的 pool 是“连数据库的入口”，这个 anthropic 是“连大模型的入口”。
-export const anthropic = new Anthropic()
+// 国内直连 Google 会被墙。Node 默认不走系统代理，所以这里手动指定：
+// 只要 .env 里配了 HTTPS_PROXY，就让 Node 的所有网络请求都走那个代理。
+const proxy = process.env.HTTPS_PROXY
+if (proxy) {
+  setGlobalDispatcher(new ProxyAgent(proxy))
+  console.log('🌐 已走代理:', proxy)
+}
 
-// 我们统一用这个模型
-export const MODEL = 'claude-opus-4-8'
+// 连 Gemini 的客户端。key 从 .env 的 GEMINI_API_KEY 读。
+export const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+
+// flash 版又快又便宜，学习够用（有免费额度）
+export const MODEL = 'gemini-2.5-flash'
