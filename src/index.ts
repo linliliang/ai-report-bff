@@ -7,6 +7,7 @@ import { streamText } from 'hono/streaming'
 import { provider } from './data/index.js'
 import { ai, MODEL } from './llm.js'
 import { Type } from '@google/genai'   // 第4关：定义工具参数类型（OBJECT/STRING…）用
+import { retrieve } from './rag.js'    // 第5关：RAG 检索
 
 const app = new Hono()
 
@@ -120,7 +121,20 @@ const paymentTool = {
     required: ['from', 'to'],
   },
 }
-
+//查入住率
+const occupancyTool = {
+  name: 'getOccupancyReport',
+  description: '查询某个时间段（可选某家酒店）的入住率报表。用户问到入住率、房间使用情况等真实数据时调用它。',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      from: { type: Type.STRING, description: '开始日期，格式 YYYY-MM-DD' },
+      to: { type: Type.STRING, description: '结束日期，格式 YYYY-MM-DD' },
+      hotelid: { type: Type.STRING, description: '酒店ID，可选，如 H000017' },
+    },
+    required: ['from', 'to'],
+  },
+}
 // 多轮记忆：多了个可选的 sessionId，用来标记“这是哪一段对话”
 const askSmartBody = z.object({
   question: z.string().min(1, 'question 不能为空'),
@@ -149,7 +163,7 @@ app.post('/ask-smart', async (c) => {
       '你是酒店报表助手。只要用户给的时间能推断出明确起止日期就直接查询：' +
       '如"2024年3月"对应 from=2024-03-01、to=2024-03-31，"第一季度"对应1-3月，不要再追问到具体某天。' +
       '只有当用户完全没提任何时间时，才反问是哪段时间；任何情况下都不要自己编造用户没提到的日期。',
-    tools: [{ functionDeclarations: [paymentTool] }],
+    tools: [{ functionDeclarations: [paymentTool,occupancyTool] }],
   }
 
   try {
@@ -171,8 +185,13 @@ app.post('/ask-smart', async (c) => {
       // 改动2：参数不合法就不查库，把错误当“工具结果”喂回给 AI，让它去问用户澄清
       toolResult = { error: '参数不合法，无法查询', details: checked.error.flatten().fieldErrors }
     } else {
-      const rows = await provider.getPaymentReport(checked.data)
-      toolResult = { rows }
+      if (call.name === 'getOccupancyReport') {
+        const rows = await provider.getOccupancyReport(checked.data)
+        toolResult = { rows }
+      } else if (call.name === 'getPaymentReport') {
+        const rows = await provider.getPaymentReport(checked.data)
+        toolResult = { rows }
+      }
     }
 
     // ③ 第二次调 AI：把「AI 的点单」+「工具结果（真数据 或 错误）」一起塞回去，让它讲成人话
@@ -197,6 +216,36 @@ app.post('/ask-smart', async (c) => {
   } catch (err) {
     return c.json({ ok: false, error: (err as Error).message }, 500)
   }
+})
+
+// —— 第 5 关 · RAG（让 AI 懂酒店术语）——
+// 例：POST /ask-rag  body: { "question": "每间可售房平均能赚多少钱？" }
+// 流程：检索相关术语 → 塞进 systemInstruction → 问 AI → 连检索到的术语一起返回
+app.post('/ask-rag', async (c) => {
+  const parsed = askBody.safeParse(await c.req.json().catch(() => ({})))
+  if (!parsed.success) {
+    return c.json({ ok: false, errors: parsed.error.flatten().fieldErrors }, 400)
+  }
+
+  // ③④ 检索：按语义相似度捞出最相关的 2 条术语
+  const hits = await retrieve(parsed.data.question, 2)
+
+  // ⑤ 塞进上下文：把检索到的术语作为“参考资料”交给 AI
+  const knowledge = hits.map((h) => '- ' + h.text).join('\n')
+  const res = await ai.models.generateContent({
+    model: MODEL,
+    contents: parsed.data.question,
+    config: {
+      systemInstruction:
+        '你是酒店经营分析助手。回答时严格依据下面提供的术语口径，不要自行发挥：\n' + knowledge,
+    },
+  })
+
+  return c.json({
+    ok: true,
+    retrieved: hits, // 顺手回给你看：检索到了哪几条、相似度多少
+    answer: res.text,
+  })
 })
 
 const port = 8787

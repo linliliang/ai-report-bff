@@ -8,7 +8,11 @@ export interface PaymentReportRow {
   orderCount: number    // 当天订单笔数
   totalAmount: number   // 当天金额合计
 }
-
+export interface OccupancyReportRow  {
+  hotelid: string
+  date: string
+  rate: number      // 入住率百分比，如 78 表示 78%
+}
 export interface PaymentReportQuery {
   hotelid?: string      // 不传 = 全部酒店
   from: string          // 起始日期 YYYY-MM-DD
@@ -19,4 +23,5 @@ export interface PaymentReportQuery {
 // 家里用 mock 实现，公司用 mysql 实现——上层代码一个字都不用改。
 export interface ReportProvider {
   getPaymentReport(q: PaymentReportQuery): Promise<PaymentReportRow[]>
+  getOccupancyReport(q: PaymentReportQuery): Promise<OccupancyReportRow[]>
 }
