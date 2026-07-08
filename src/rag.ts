@@ -1,13 +1,15 @@
+import Database from 'better-sqlite3'
+import * as sqliteVec from 'sqlite-vec'
 import { ai } from './llm.js'
 
-// ============ 第 5 关 · RAG（检索增强）============
-// 目标：让 AI 听懂它训练时不一定懂的“酒店内部术语/口径”。
-// 机制五步：① 建知识库 ② 离线嵌入 ③ 查询嵌入 ④ 算相似度 ⑤ 塞进上下文
-// 本文件负责 ①~④，第⑤步（塞进上下文）在 index.ts 的 /ask-rag 里做。
+// ============ 第 5 关 · RAG（检索增强）· 向量数据库版 ============
+// 和上一版比，唯一变化：存储 + 检索从「内存数组 + 手写 cosine」
+// 换成「sqlite-vec 向量数据库 + 一句 SQL」。机制五步不变。
 
 const EMBED_MODEL = 'gemini-embedding-001'
+const DIM = 768 // 显式固定维度：建向量表时 float[DIM] 必须和嵌入维度一致
 
-// ① 知识库：每条是一小段“术语解释”。真实项目里这些来自你们的字段字典/制度文档。
+// ① 知识库：真实项目里这些来自你们的字段字典/制度文档
 const KNOWLEDGE: string[] = [
   'OCC（入住率，Occupancy）：已售客房数 ÷ 可售客房总数 × 100%，衡量房间卖出去的比例。',
   'ADR（平均房价，Average Daily Rate）：客房总收入 ÷ 已售客房数，即每间卖出去的房平均卖了多少钱。',
@@ -17,46 +19,57 @@ const KNOWLEDGE: string[] = [
   '房态：客房当前状态，包括可售、已入住、维修、脏房、净房等。',
 ]
 
-// 一条知识 = 文字 + 它的向量。启动时算好，存内存。
-type Doc = { text: string; vector: number[] }
-let store: Doc[] = []
+let db: Database.Database | null = null
 let ready: Promise<void> | null = null
 
-// 把一批文字转成向量。response.embeddings 里每条的 values 就是那串数字。
-async function embed(texts: string[]): Promise<number[][]> {
-  const res = await ai.models.embedContent({ model: EMBED_MODEL, contents: texts })
-  return (res.embeddings ?? []).map((e) => e.values as number[])
+
+
+
+
+// ③④ 检索：手写 cosine 循环 → 一句 SQL。这就是「向量数据库」替你干的活。
+export async function retrieve(question: string, topK = 2) {
+  await initRag()
+  const [qVec] = await embed([question])
+  const rows = db!
+    .prepare(
+      `SELECT text, distance
+       FROM vec_terms
+       WHERE embedding MATCH ?
+       ORDER BY distance
+       LIMIT ?`,
+    )
+    .all(JSON.stringify(qVec), topK) as { text: string; distance: number }[]
+  // cosine distance 越小越像；转成 score=1-distance，和上一版口径一致
+  return rows.map((r) => ({ text: r.text, score: 1 - r.distance }))
 }
 
-// ② 离线嵌入：把整个知识库转成向量，只做一次（懒加载：第一次用到时才算）。
+
+// ② 建库 + 入库（懒加载，只做一次）
 export function initRag(): Promise<void> {
   if (!ready) {
-    ready = embed(KNOWLEDGE).then((vectors) => {
-      store = KNOWLEDGE.map((text, i) => ({ text, vector: vectors[i] }))
-      console.log(`📚 RAG 知识库已嵌入：${store.length} 条`)
-    })
+    ready = (async () => {
+      db = new Database(':memory:') // 学习用内存库；改成 new Database('rag.db') 就落成磁盘文件
+      sqliteVec.load(db)
+      // 向量表：embedding 是索引列（float[768]、用 cosine 距离）；+text 是附加列，存原文
+      db.exec(
+        `CREATE VIRTUAL TABLE vec_terms USING vec0(embedding float[${DIM}] distance_metric=cosine, +text text)`,
+      )
+      const vectors = await embed(KNOWLEDGE)
+      const insert = db.prepare('INSERT INTO vec_terms(rowid, embedding, text) VALUES (?, ?, ?)')
+      // rowid 必须是整数 → 用 BigInt；向量用 JSON 字符串传
+      KNOWLEDGE.forEach((text, i) => insert.run(BigInt(i), JSON.stringify(vectors[i]), text))
+      console.log(`📚 RAG 知识库已入库(sqlite-vec)：${KNOWLEDGE.length} 条`)
+    })()
   }
   return ready
 }
 
-// 余弦相似度：两个向量“方向”有多接近。1=几乎同义，0=无关。
-// 公式：点积 ÷ (各自长度相乘)。这就是“语义相似”背后的数学。
-function cosine(a: number[], b: number[]): number {
-  let dot = 0, na = 0, nb = 0
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i]
-    na += a[i] * a[i]
-    nb += b[i] * b[i]
-  }
-  return dot / (Math.sqrt(na) * Math.sqrt(nb))
-}
-
-// ③④ 检索：把问题也嵌入，和每条知识算相似度，返回最相关的前 topK 条。
-export async function retrieve(question: string, topK = 2) {
-  await initRag()
-  const [qVec] = await embed([question])
-  return store
-    .map((d) => ({ text: d.text, score: cosine(qVec, d.vector) }))
-    .sort((a, b) => b.score - a.score) // 相似度从高到低
-    .slice(0, topK)
+// 把一批文字转成向量。outputDimensionality 固定成 DIM，和建表维度对齐。
+async function embed(texts: string[]): Promise<number[][]> {
+  const res = await ai.models.embedContent({
+    model: EMBED_MODEL,
+    contents: texts,
+    config: { outputDimensionality: DIM },
+  })
+  return (res.embeddings ?? []).map((e) => e.values as number[])
 }
